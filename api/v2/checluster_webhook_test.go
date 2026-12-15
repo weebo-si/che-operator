@@ -17,21 +17,17 @@ import (
 	"errors"
 	"testing"
 
-	"k8s.io/apimachinery/pkg/runtime"
-	"k8s.io/client-go/kubernetes/fake"
-	k8stesting "k8s.io/client-go/testing"
-
+	"github.com/eclipse-che/che-operator/pkg/common/clusterapi"
 	"github.com/eclipse-che/che-operator/pkg/common/constants"
 	"github.com/eclipse-che/che-operator/pkg/common/infrastructure"
-	k8shelper "github.com/eclipse-che/che-operator/pkg/common/k8s-helper"
 	"github.com/stretchr/testify/assert"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 )
 
 func TestValidateScmSecrets(t *testing.T) {
-	k8sHelper := k8shelper.GetInstance()
-
 	githubSecret := &corev1.Secret{
 		ObjectMeta: metav1.ObjectMeta{
 			Namespace: "eclipse-che",
@@ -42,7 +38,7 @@ func TestValidateScmSecrets(t *testing.T) {
 			"secret": []byte("secret"),
 		},
 	}
-	_, err := k8sHelper.GetClientSet().CoreV1().Secrets("eclipse-che").Create(context.TODO(), githubSecret, metav1.CreateOptions{})
+	err := clusterapi.Get().Client.Create(context.TODO(), githubSecret)
 	assert.Nil(t, err)
 
 	gitlabSecret := &corev1.Secret{
@@ -58,7 +54,7 @@ func TestValidateScmSecrets(t *testing.T) {
 			"secret": []byte("secret"),
 		},
 	}
-	_, err = k8sHelper.GetClientSet().CoreV1().Secrets("eclipse-che").Create(context.TODO(), gitlabSecret, metav1.CreateOptions{})
+	err = clusterapi.Get().Client.Create(context.TODO(), gitlabSecret)
 	assert.Nil(t, err)
 
 	bitbucketSecret := &corev1.Secret{
@@ -71,7 +67,7 @@ func TestValidateScmSecrets(t *testing.T) {
 			"consumer.key": []byte("secret"),
 		},
 	}
-	_, err = k8sHelper.GetClientSet().CoreV1().Secrets("eclipse-che").Create(context.TODO(), bitbucketSecret, metav1.CreateOptions{})
+	err = clusterapi.Get().Client.Create(context.TODO(), bitbucketSecret)
 	assert.Nil(t, err)
 
 	checluster := &CheCluster{
@@ -108,26 +104,34 @@ func TestValidateScmSecrets(t *testing.T) {
 	_, err = cheClusterValidator.ValidateCreate(context.TODO(), checluster)
 	assert.Nil(t, err)
 
-	githubSecret, err = k8sHelper.GetClientSet().CoreV1().Secrets("eclipse-che").Get(context.TODO(), "github-scm-secret", metav1.GetOptions{})
-	assert.Nil(t, err)
-	assert.Equal(t, "github", githubSecret.Annotations[constants.CheEclipseOrgOAuthScmServer])
-	assert.Equal(t, "github-endpoint", githubSecret.Annotations[constants.CheEclipseOrgScmServerEndpoint])
-	assert.Equal(t, constants.OAuthScmConfiguration, githubSecret.Labels[constants.KubernetesComponentLabelKey])
-	assert.Equal(t, constants.CheEclipseOrg, githubSecret.Labels[constants.KubernetesPartOfLabelKey])
+	secret := &corev1.Secret{}
 
-	gitlabSecret, err = k8sHelper.GetClientSet().CoreV1().Secrets("eclipse-che").Get(context.TODO(), "gitlab-scm-secret", metav1.GetOptions{})
-	assert.Nil(t, err)
-	assert.Equal(t, "gitlab", gitlabSecret.Annotations[constants.CheEclipseOrgOAuthScmServer])
-	assert.Equal(t, "gitlab-endpoint-secret", gitlabSecret.Annotations[constants.CheEclipseOrgScmServerEndpoint])
-	assert.Equal(t, constants.OAuthScmConfiguration, gitlabSecret.Labels[constants.KubernetesComponentLabelKey])
-	assert.Equal(t, constants.CheEclipseOrg, gitlabSecret.Labels[constants.KubernetesPartOfLabelKey])
+	key := client.ObjectKey{Namespace: "eclipse-che", Name: "github-scm-secret"}
+	err = clusterapi.Get().NonCachingClient.Get(context.TODO(), key, secret)
 
-	bitbucketSecret, err = k8sHelper.GetClientSet().CoreV1().Secrets("eclipse-che").Get(context.TODO(), "bitbucket-scm-secret", metav1.GetOptions{})
 	assert.Nil(t, err)
-	assert.Equal(t, "bitbucket", bitbucketSecret.Annotations[constants.CheEclipseOrgOAuthScmServer])
-	assert.Empty(t, bitbucketSecret.Annotations[constants.CheEclipseOrgScmServerEndpoint])
-	assert.Equal(t, constants.OAuthScmConfiguration, bitbucketSecret.Labels[constants.KubernetesComponentLabelKey])
-	assert.Equal(t, constants.CheEclipseOrg, bitbucketSecret.Labels[constants.KubernetesPartOfLabelKey])
+	assert.Equal(t, "github", secret.Annotations[constants.CheEclipseOrgOAuthScmServer])
+	assert.Equal(t, "github-endpoint", secret.Annotations[constants.CheEclipseOrgScmServerEndpoint])
+	assert.Equal(t, constants.OAuthScmConfiguration, secret.Labels[constants.KubernetesComponentLabelKey])
+	assert.Equal(t, constants.CheEclipseOrg, secret.Labels[constants.KubernetesPartOfLabelKey])
+
+	key = client.ObjectKey{Namespace: "eclipse-che", Name: "gitlab-scm-secret"}
+	err = clusterapi.Get().NonCachingClient.Get(context.TODO(), key, secret)
+
+	assert.Nil(t, err)
+	assert.Equal(t, "gitlab", secret.Annotations[constants.CheEclipseOrgOAuthScmServer])
+	assert.Equal(t, "gitlab-endpoint-secret", secret.Annotations[constants.CheEclipseOrgScmServerEndpoint])
+	assert.Equal(t, constants.OAuthScmConfiguration, secret.Labels[constants.KubernetesComponentLabelKey])
+	assert.Equal(t, constants.CheEclipseOrg, secret.Labels[constants.KubernetesPartOfLabelKey])
+
+	key = client.ObjectKey{Namespace: "eclipse-che", Name: "bitbucket-scm-secret"}
+	err = clusterapi.Get().NonCachingClient.Get(context.TODO(), key, secret)
+
+	assert.Nil(t, err)
+	assert.Equal(t, "bitbucket", secret.Annotations[constants.CheEclipseOrgOAuthScmServer])
+	assert.Empty(t, secret.Annotations[constants.CheEclipseOrgScmServerEndpoint])
+	assert.Equal(t, constants.OAuthScmConfiguration, secret.Labels[constants.KubernetesComponentLabelKey])
+	assert.Equal(t, constants.CheEclipseOrg, secret.Labels[constants.KubernetesPartOfLabelKey])
 }
 
 func TestValidateOpenVSXClaimSize(t *testing.T) {
@@ -153,7 +157,7 @@ func TestValidateOpenVSXClaimSize(t *testing.T) {
 		},
 	}
 
-	err := cheClusterValidator.validate(checluster)
+	err := cheClusterValidator.validate(context.TODO(), checluster)
 	assert.NoError(t, err)
 }
 
@@ -177,7 +181,7 @@ func TestValidateOpenVSXServerClaimSizeInvalid(t *testing.T) {
 		},
 	}
 
-	err := cheClusterValidator.validate(checluster)
+	err := cheClusterValidator.validate(context.TODO(), checluster)
 	assert.Error(t, err)
 }
 
@@ -201,13 +205,11 @@ func TestValidateOpenVSXSDatabaseClaimSizeInvalid(t *testing.T) {
 		},
 	}
 
-	err := cheClusterValidator.validate(checluster)
+	err := cheClusterValidator.validate(context.TODO(), checluster)
 	assert.Error(t, err)
 }
 
 func TestValidateOpenVSXCredentialsSecret(t *testing.T) {
-	k8sHelper := k8shelper.GetInstance()
-
 	secret := &corev1.Secret{
 		ObjectMeta: metav1.ObjectMeta{
 			Namespace: "eclipse-che",
@@ -223,7 +225,7 @@ func TestValidateOpenVSXCredentialsSecret(t *testing.T) {
 			"openvsx-admin-token":     []byte("admin-token"),
 		},
 	}
-	_, err := k8sHelper.GetClientSet().CoreV1().Secrets("eclipse-che").Create(context.TODO(), secret, metav1.CreateOptions{})
+	err := clusterapi.Get().Client.Create(context.TODO(), secret)
 	assert.NoError(t, err)
 
 	cheClusterValidator := CheClusterValidator{}
@@ -243,13 +245,11 @@ func TestValidateOpenVSXCredentialsSecret(t *testing.T) {
 		},
 	}
 
-	err = cheClusterValidator.validate(checluster)
+	err = cheClusterValidator.validate(context.TODO(), checluster)
 	assert.NoError(t, err)
 }
 
 func TestValidateOpenVSXCredentialsSecretMissingKeys(t *testing.T) {
-	k8sHelper := k8shelper.GetInstance()
-
 	secret := &corev1.Secret{
 		ObjectMeta: metav1.ObjectMeta{
 			Namespace: "eclipse-che",
@@ -259,7 +259,7 @@ func TestValidateOpenVSXCredentialsSecretMissingKeys(t *testing.T) {
 			"database-user": []byte("user"),
 		},
 	}
-	_, err := k8sHelper.GetClientSet().CoreV1().Secrets("eclipse-che").Create(context.TODO(), secret, metav1.CreateOptions{})
+	err := clusterapi.Get().Client.Create(context.TODO(), secret)
 	assert.NoError(t, err)
 
 	cheClusterValidator := CheClusterValidator{}
@@ -279,7 +279,7 @@ func TestValidateOpenVSXCredentialsSecretMissingKeys(t *testing.T) {
 		},
 	}
 
-	err = cheClusterValidator.validate(checluster)
+	err = cheClusterValidator.validate(context.TODO(), checluster)
 	assert.Error(t, err)
 }
 
@@ -313,8 +313,7 @@ func TestValidateScmSecretsShouldThrowError(t *testing.T) {
 		},
 	}
 
-	k8sHelper := k8shelper.GetInstance()
-	_, err = k8sHelper.GetClientSet().CoreV1().Secrets("eclipse-che").Create(context.TODO(), githubSecret, metav1.CreateOptions{})
+	err = clusterapi.Get().Client.Create(context.TODO(), githubSecret)
 	assert.Nil(t, err)
 
 	_, err = cheClusterValidator.ValidateCreate(context.TODO(), checluster)
@@ -323,7 +322,6 @@ func TestValidateScmSecretsShouldThrowError(t *testing.T) {
 }
 
 func TestValidateForgejoScmSecrets(t *testing.T) {
-	k8sHelper := k8shelper.GetInstance()
 	namespace := "eclipse-che-forgejo"
 
 	newCheCluster := func(secretNames ...string) *CheCluster {
@@ -354,12 +352,12 @@ func TestValidateForgejoScmSecrets(t *testing.T) {
 			},
 			Data: data,
 		}
-		_, err := k8sHelper.GetClientSet().CoreV1().Secrets(namespace).Create(context.TODO(), secret, metav1.CreateOptions{})
+		err := clusterapi.Get().Client.Create(context.TODO(), secret)
 		assert.NoError(t, err)
 	}
 
 	deleteSecret := func(name string) {
-		err := k8sHelper.GetClientSet().CoreV1().Secrets(namespace).Delete(context.TODO(), name, metav1.DeleteOptions{})
+		err := clusterapi.Get().Client.Delete(context.TODO(), &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace}})
 		assert.NoError(t, err)
 	}
 
@@ -403,7 +401,8 @@ func TestValidateForgejoScmSecrets(t *testing.T) {
 		assert.NoError(t, err)
 		assert.Empty(t, warnings)
 
-		secret, err := k8sHelper.GetClientSet().CoreV1().Secrets(namespace).Get(context.TODO(), "forgejo-valid", metav1.GetOptions{})
+		secret := &corev1.Secret{}
+		err = clusterapi.Get().NonCachingClient.Get(context.TODO(), client.ObjectKey{Name: "forgejo-valid", Namespace: namespace}, secret)
 		assert.NoError(t, err)
 		assert.Equal(t, "forgejo", secret.Annotations[constants.CheEclipseOrgOAuthScmServer])
 		assert.Equal(t, "https://forgejo.example.com", secret.Annotations[constants.CheEclipseOrgScmServerEndpoint])
@@ -437,7 +436,6 @@ func TestValidateForgejoScmSecrets(t *testing.T) {
 }
 
 func TestValidateForgejoScmSecretMissingEndpointIsNotLabelled(t *testing.T) {
-	k8sHelper := k8shelper.GetInstance()
 	namespace := "eclipse-che-forgejo-not-labelled"
 	secretName := "forgejo-missing-endpoint-not-labelled"
 
@@ -451,10 +449,10 @@ func TestValidateForgejoScmSecretMissingEndpointIsNotLabelled(t *testing.T) {
 			"secret": []byte("secret"),
 		},
 	}
-	_, err := k8sHelper.GetClientSet().CoreV1().Secrets(namespace).Create(context.TODO(), secret, metav1.CreateOptions{})
+	err := clusterapi.Get().Client.Create(context.TODO(), secret)
 	assert.NoError(t, err)
 	defer func() {
-		err := k8sHelper.GetClientSet().CoreV1().Secrets(namespace).Delete(context.TODO(), secretName, metav1.DeleteOptions{})
+		err := clusterapi.Get().Client.Delete(context.TODO(), &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: secretName, Namespace: namespace}})
 		assert.NoError(t, err)
 	}()
 
@@ -475,18 +473,24 @@ func TestValidateForgejoScmSecretMissingEndpointIsNotLabelled(t *testing.T) {
 	assert.Error(t, err)
 	assert.Equal(t, "annotation 'che.eclipse.org/scm-server-endpoint' not found in secret "+secretName, err.Error())
 
-	secret, err = k8sHelper.GetClientSet().CoreV1().Secrets(namespace).Get(context.TODO(), secretName, metav1.GetOptions{})
+	secret = &corev1.Secret{}
+	err = clusterapi.Get().NonCachingClient.Get(context.TODO(), client.ObjectKey{Name: secretName, Namespace: namespace}, secret)
 	assert.NoError(t, err)
 	assert.Empty(t, secret.Labels)
 	assert.Empty(t, secret.Annotations)
 }
 
 func TestForgejoWarningsWhenSecretsCannotBeListed(t *testing.T) {
-	clientSet := k8shelper.GetInstance().GetClientSet().(*fake.Clientset)
-	reactionChain := clientSet.ReactionChain
-	defer func() { clientSet.ReactionChain = reactionChain }()
-	clientSet.PrependReactor("list", "secrets", func(action k8stesting.Action) (bool, runtime.Object, error) {
-		return true, nil, errors.New("cannot list secrets")
+	api := clusterapi.Get()
+	nonCachingClient := api.NonCachingClient
+	defer func() { api.NonCachingClient = nonCachingClient }()
+	api.NonCachingClient = interceptor.NewClient(nonCachingClient.(client.WithWatch), interceptor.Funcs{
+		List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+			if _, ok := list.(*corev1.SecretList); ok {
+				return errors.New("cannot list secrets")
+			}
+			return c.List(ctx, list, opts...)
+		},
 	})
 
 	warnings, err := (&CheClusterValidator{}).ValidateUpdate(context.TODO(), nil, &CheCluster{
@@ -510,11 +514,11 @@ func TestValidateNetworkingDomainOnKubernetes(t *testing.T) {
 		},
 	}
 
-	err := cheClusterValidator.validate(checluster)
+	err := cheClusterValidator.validate(context.TODO(), checluster)
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "spec.networking.domain")
 
 	checluster.Spec.Networking.Domain = "example.com"
-	err = cheClusterValidator.validate(checluster)
+	err = cheClusterValidator.validate(context.TODO(), checluster)
 	assert.NoError(t, err)
 }

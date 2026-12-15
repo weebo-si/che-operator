@@ -22,6 +22,7 @@ import (
 	"testing"
 
 	"github.com/eclipse-che/che-operator/pkg/common/chetypes"
+	"github.com/eclipse-che/che-operator/pkg/common/infrastructure"
 	"github.com/eclipse-che/che-operator/pkg/common/test"
 	"github.com/go-logr/logr"
 	"github.com/stretchr/testify/assert"
@@ -64,7 +65,8 @@ func isCalledFrom(funcName string) bool {
 }
 
 func TestMountForgejoOAuthConfigListError(t *testing.T) {
-	cheCtx := test.NewCtxBuilder().Build()
+	test.StartOn(infrastructure.OpenShiftV4)
+	cheCtx := test.NewCheContextBuilder().Build()
 	failSecretListsIn(cheCtx, "MountForgejoOAuthConfig")
 
 	err := MountForgejoOAuthConfig(cheCtx, &appsv1.Deployment{})
@@ -73,7 +75,8 @@ func TestMountForgejoOAuthConfigListError(t *testing.T) {
 }
 
 func TestDeploymentSpecForgejoOAuthConfigError(t *testing.T) {
-	cheCtx := test.NewCtxBuilder().Build()
+	test.StartOn(infrastructure.OpenShiftV4)
+	cheCtx := test.NewCheContextBuilder().Build()
 	failSecretListsIn(cheCtx, "MountForgejoOAuthConfig")
 
 	deployment, err := NewCheServerReconciler().getDeploymentSpec(cheCtx)
@@ -116,7 +119,8 @@ func TestMountForgejoOAuthConfigLogsWhenTooManySecrets(t *testing.T) {
 
 	t.Run("two secrets", func(t *testing.T) {
 		logs := captureLogs(t)
-		cheCtx := test.NewCtxBuilder().
+		test.StartOn(infrastructure.OpenShiftV4)
+		cheCtx := test.NewCheContextBuilder().
 			WithObjects(newForgejoSecret("forgejo-oauth-config-a", "https://forgejo-a.example.com")).
 			WithObjects(newForgejoSecret("forgejo-oauth-config-b", "https://forgejo-b.example.com")).
 			WithObjects(newForgejoSecret("forgejo-oauth-config-no-endpoint", "")).
@@ -128,7 +132,8 @@ func TestMountForgejoOAuthConfigLogsWhenTooManySecrets(t *testing.T) {
 
 	t.Run("three secrets", func(t *testing.T) {
 		logs := captureLogs(t)
-		cheCtx := test.NewCtxBuilder().
+		test.StartOn(infrastructure.OpenShiftV4)
+		cheCtx := test.NewCheContextBuilder().
 			WithObjects(newForgejoSecret("forgejo-oauth-config-a", "https://forgejo-a.example.com")).
 			WithObjects(newForgejoSecret("forgejo-oauth-config-b", "https://forgejo-b.example.com")).
 			WithObjects(newForgejoSecret("forgejo-oauth-config-c", "https://forgejo-c.example.com")).

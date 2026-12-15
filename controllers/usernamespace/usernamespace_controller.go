@@ -16,15 +16,19 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/eclipse-che/che-operator/pkg/common/cheproxy"
+	"github.com/eclipse-che/che-operator/pkg/common/clusterapi"
 	"github.com/eclipse-che/che-operator/pkg/common/diffs"
 	"github.com/eclipse-che/che-operator/pkg/common/infrastructure"
-	containercapabilties "github.com/eclipse-che/che-operator/pkg/deploy/container-capabilities"
 	"github.com/eclipse-che/che-operator/pkg/provision/resources"
+	containercapabilities "github.com/eclipse-che/che-operator/pkg/reconciler/container-capabilities"
+	"github.com/eclipse-che/che-operator/pkg/reconciler/proxyconfig"
 	rbacv1 "k8s.io/api/rbac/v1"
 	"k8s.io/utils/ptr"
 
@@ -39,14 +43,13 @@ import (
 
 	dwconstants "github.com/devfile/devworkspace-operator/pkg/constants"
 	chev2 "github.com/eclipse-che/che-operator/api/v2"
-	"github.com/eclipse-che/che-operator/controllers/che"
 	"github.com/eclipse-che/che-operator/pkg/deploy"
+	configv1 "github.com/openshift/api/config/v1"
 	projectv1 "github.com/openshift/api/project/v1"
 	"github.com/sirupsen/logrus"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -67,12 +70,9 @@ var (
 )
 
 type CheUserNamespaceReconciler struct {
-	scheme                 *runtime.Scheme
-	client                 client.Client
-	nonCachedClient        client.Client
-	clientWrapper          *clientwrapper.K8sClientWrapper
-	nonCachedClientWrapper *clientwrapper.K8sClientWrapper
-	namespaceCache         *namespacecache.NamespaceCache
+	namespaceCache *namespacecache.NamespaceCache
+
+	clusterAPI *clusterapi.ClusterAPI
 
 	dwoNamespace   string
 	dwoNamespaceMu sync.RWMutex
@@ -80,20 +80,8 @@ type CheUserNamespaceReconciler struct {
 
 var _ reconcile.Reconciler = (*CheUserNamespaceReconciler)(nil)
 
-func NewCheUserNamespaceReconciler(
-	client client.Client,
-	noncachedClient client.Client,
-	scheme *runtime.Scheme,
-	namespaceCache *namespacecache.NamespaceCache) *CheUserNamespaceReconciler {
-
-	return &CheUserNamespaceReconciler{
-		scheme:                 scheme,
-		client:                 client,
-		nonCachedClient:        noncachedClient,
-		clientWrapper:          clientwrapper.New(client, scheme),
-		nonCachedClientWrapper: clientwrapper.New(noncachedClient, scheme),
-		namespaceCache:         namespaceCache,
-	}
+func NewCheUserNamespaceReconciler(namespaceCache *namespacecache.NamespaceCache) *CheUserNamespaceReconciler {
+	return &CheUserNamespaceReconciler{clusterAPI: clusterapi.Get(), namespaceCache: namespaceCache}
 }
 
 func (r *CheUserNamespaceReconciler) SetupWithManager(mgr ctrl.Manager) error {
@@ -114,6 +102,10 @@ func (r *CheUserNamespaceReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Watches(&corev1.Secret{}, r.watchRulesForSecrets(ctx)).
 		Watches(&corev1.ConfigMap{}, r.watchRulesForConfigMaps(ctx)).
 		Watches(&chev2.CheCluster{}, r.triggerAllNamespaces())
+
+	if infrastructure.IsOpenShift() {
+		bld.Watches(&configv1.Proxy{}, r.watchClusterProxy())
+	}
 
 	// Use controller.TypedOptions to allow to configure 2 controllers for same object being reconciled
 	return bld.WithOptions(
@@ -175,26 +167,44 @@ func (r *CheUserNamespaceReconciler) isInManagedNamespace(ctx context.Context, o
 	return err == nil && info != nil && info.IsWorkspaceNamespace
 }
 
-func (r *CheUserNamespaceReconciler) triggerAllNamespaces() handler.EventHandler {
+// watchClusterProxy only reacts to the cluster-wide proxy configuration named
+// 'cluster'; any other Proxy object must not trigger reconciliation of user namespaces.
+func (r *CheUserNamespaceReconciler) watchClusterProxy() handler.EventHandler {
 	return handler.EnqueueRequestsFromMapFunc(
 		handler.MapFunc(func(ctx context.Context, obj client.Object) []reconcile.Request {
-			nss := r.namespaceCache.GetAllKnownNamespaces()
-			ret := make([]reconcile.Request, 0, len(nss))
-
-			for _, ns := range nss {
-				ret = append(ret, reconcile.Request{
-					NamespacedName: types.NamespacedName{Name: ns},
-				})
+			if obj.GetName() != resources.ProxyResourceName {
+				return []reconcile.Request{}
 			}
 
-			return ret
+			return r.allNamespacesRequests()
 		}),
 	)
 }
 
+func (r *CheUserNamespaceReconciler) triggerAllNamespaces() handler.EventHandler {
+	return handler.EnqueueRequestsFromMapFunc(
+		handler.MapFunc(func(ctx context.Context, obj client.Object) []reconcile.Request {
+			return r.allNamespacesRequests()
+		}),
+	)
+}
+
+func (r *CheUserNamespaceReconciler) allNamespacesRequests() []reconcile.Request {
+	nss := r.namespaceCache.GetAllKnownNamespaces()
+	ret := make([]reconcile.Request, 0, len(nss))
+
+	for _, ns := range nss {
+		ret = append(ret, reconcile.Request{
+			NamespacedName: types.NamespacedName{Name: ns},
+		})
+	}
+
+	return ret
+}
+
 func (r *CheUserNamespaceReconciler) hasCheCluster(ctx context.Context, namespace string) bool {
 	list := chev2.CheClusterList{}
-	if err := r.client.List(ctx, &list, client.InNamespace(namespace)); err != nil {
+	if err := r.clusterAPI.Client.List(ctx, &list, client.InNamespace(namespace)); err != nil {
 		return false
 	}
 
@@ -217,7 +227,7 @@ func (r *CheUserNamespaceReconciler) Reconcile(ctx context.Context, req ctrl.Req
 		return ctrl.Result{}, nil
 	}
 
-	checluster, err := resources.CheCluster.Find(ctx, r.client)
+	checluster, err := resources.CheCluster.Find(ctx, r.clusterAPI.Client)
 	if checluster == nil || err != nil {
 		// CheCluster is not found or error occurred, requeue the request
 		return ctrl.Result{}, err
@@ -225,16 +235,17 @@ func (r *CheUserNamespaceReconciler) Reconcile(ctx context.Context, req ctrl.Req
 
 	// let's construct the CheContext to be able to use methods from v1 operator
 	cheCtx := &chetypes.CheContext{
-		CheCluster: checluster,
-		ClusterAPI: chetypes.ClusterAPI{
-			Client:                  r.client,
-			NonCachingClient:        r.nonCachedClient,
-			ClientWrapper:           r.clientWrapper,
-			NonCachingClientWrapper: r.nonCachedClientWrapper,
-			Scheme:                  r.scheme,
-		},
+		CheCluster:   checluster,
+		ClusterAPI:   r.clusterAPI,
+		Proxy:        &cheproxy.Proxy{},
 		Context:      ctx,
 		DWONamespace: r.getDWONamespace(),
+	}
+
+	// Ensures proxy config is set in CheContext
+	result, done, err := proxyconfig.NewReconciler().Reconcile(cheCtx)
+	if !done {
+		return result, err
 	}
 
 	// Deprecated [CRW-6792].
@@ -274,24 +285,34 @@ func (r *CheUserNamespaceReconciler) Reconcile(ctx context.Context, req ctrl.Req
 		return ctrl.Result{}, err
 	}
 
-	if err = r.reconcileSCCPrivileges(
-		info.Username,
-		req.Name,
-		containercapabilties.NewContainerBuild(),
-		checluster.IsContainerBuildCapabilitiesEnabled(),
-	); err != nil {
-		logrus.Errorf("Failed to reconcile the SCC privileges in namespace '%s': %v", req.Name, err)
-		return ctrl.Result{}, err
-	}
+	if infrastructure.IsOpenShift() {
+		if done, err := r.reconcileSCCPrivileges(
+			ctx,
+			info.Username,
+			req.Name,
+			containercapabilities.NewBuildCapability(),
+			checluster.IsContainerBuildCapabilitiesEnabled(),
+		); !done {
+			if err != nil {
+				logrus.Errorf("Failed to reconcile the SCC privileges in namespace '%s': %v", req.Name, err)
+				return ctrl.Result{}, err
+			}
+			return ctrl.Result{RequeueAfter: time.Second}, nil
+		}
 
-	if err = r.reconcileSCCPrivileges(
-		info.Username,
-		req.Name,
-		containercapabilties.NewContainerRun(),
-		checluster.IsContainerRunCapabilitiesEnabled(),
-	); err != nil {
-		logrus.Errorf("Failed to reconcile the SCC privileges in namespace '%s': %v", req.Name, err)
-		return ctrl.Result{}, err
+		if done, err := r.reconcileSCCPrivileges(
+			ctx,
+			info.Username,
+			req.Name,
+			containercapabilities.NewRunCapability(),
+			checluster.IsContainerRunCapabilitiesEnabled(),
+		); !done {
+			if err != nil {
+				logrus.Errorf("Failed to reconcile the SCC privileges in namespace '%s': %v", req.Name, err)
+				return ctrl.Result{}, err
+			}
+			return ctrl.Result{RequeueAfter: time.Second}, nil
+		}
 	}
 
 	if done, err := r.reconcileAgentSandboxRbac(info.Username, req.Name, cheCtx); !done {
@@ -319,7 +340,7 @@ func (r *CheUserNamespaceReconciler) reconcileSelfSignedCert(ctx context.Context
 	targetCertName := prefixedName("server-cert")
 
 	delSecret := func() error {
-		return r.nonCachedClientWrapper.DeleteByKeyIgnoreNotFound(
+		return r.clusterAPI.NonCachingClientWrapper.DeleteByKeyIgnoreNotFound(
 			ctx,
 			client.ObjectKey{Name: targetCertName, Namespace: targetNs},
 			&corev1.Secret{},
@@ -327,7 +348,7 @@ func (r *CheUserNamespaceReconciler) reconcileSelfSignedCert(ctx context.Context
 	}
 
 	cheCert := &corev1.Secret{}
-	if err := r.client.Get(ctx, client.ObjectKey{Name: constants.SelfSignedCertificateSecretName, Namespace: checluster.Namespace}, cheCert); err != nil {
+	if err := r.clusterAPI.Client.Get(ctx, client.ObjectKey{Name: constants.SelfSignedCertificateSecretName, Namespace: checluster.Namespace}, cheCert); err != nil {
 		if !errors.IsNotFound(err) {
 			return err
 		}
@@ -363,7 +384,7 @@ func (r *CheUserNamespaceReconciler) reconcileSelfSignedCert(ctx context.Context
 		Type: cheCert.Type,
 	}
 
-	if err := r.nonCachedClientWrapper.Sync(
+	if err := r.clusterAPI.NonCachingClientWrapper.Sync(
 		ctx,
 		targetCert,
 		&clientwrapper.SyncOptions{DiffOpts: deploy.SecretDiffOpts},
@@ -384,7 +405,7 @@ func (r *CheUserNamespaceReconciler) reconcileTrustedCerts(ctx context.Context, 
 	// See cerificates#syncCheCABundleCerts
 	trustedCACertsCMKey := client.ObjectKey{Name: prefixedName("trusted-ca-certs"), Namespace: targetNs}
 
-	return r.nonCachedClientWrapper.DeleteByKeyIgnoreNotFound(ctx, trustedCACertsCMKey, &corev1.ConfigMap{})
+	return r.clusterAPI.NonCachingClientWrapper.DeleteByKeyIgnoreNotFound(ctx, trustedCACertsCMKey, &corev1.ConfigMap{})
 }
 
 func (r *CheUserNamespaceReconciler) reconcileUserSettings(
@@ -401,7 +422,7 @@ func (r *CheUserNamespaceReconciler) reconcileUserSettings(
 
 	// delete previously created CMs
 	for _, name := range cm2Delete {
-		if err := r.nonCachedClientWrapper.DeleteByKeyIgnoreNotFound(
+		if err := r.clusterAPI.NonCachingClientWrapper.DeleteByKeyIgnoreNotFound(
 			cheCtx.Context,
 			client.ObjectKey{Name: name, Namespace: targetNs},
 			&corev1.ConfigMap{},
@@ -470,22 +491,8 @@ func (r *CheUserNamespaceReconciler) reconcileUserSettings(
 		}
 	}
 
-	// proxy settings
-	if proxyConfig, err := che.GetProxyConfiguration(cheCtx); err != nil {
-		return err
-	} else if proxyConfig != nil {
-		if proxyConfig.HttpProxy != "" {
-			data["HTTP_PROXY"] = proxyConfig.HttpProxy
-			data["http_proxy"] = proxyConfig.HttpProxy
-		}
-		if proxyConfig.HttpsProxy != "" {
-			data["HTTPS_PROXY"] = proxyConfig.HttpsProxy
-			data["https_proxy"] = proxyConfig.HttpsProxy
-		}
-		if proxyConfig.NoProxy != "" {
-			data["NO_PROXY"] = proxyConfig.NoProxy
-			data["no_proxy"] = proxyConfig.NoProxy
-		}
+	if cheCtx.Proxy.IsPresent() {
+		maps.Copy(data, cheCtx.Proxy.AsMap())
 	}
 
 	cm := &corev1.ConfigMap{
@@ -502,7 +509,7 @@ func (r *CheUserNamespaceReconciler) reconcileUserSettings(
 		Data: data,
 	}
 
-	if err := r.nonCachedClientWrapper.Sync(
+	if err := r.clusterAPI.NonCachingClientWrapper.Sync(
 		cheCtx.Context,
 		cm,
 		&clientwrapper.SyncOptions{DiffOpts: diffs.ConfigMapEnsureLabels},
@@ -519,7 +526,7 @@ func (r *CheUserNamespaceReconciler) reconcileGitTlsCertificate(ctx context.Cont
 	}
 	targetName := prefixedName("git-tls-creds")
 	delConfigMap := func() error {
-		return r.nonCachedClientWrapper.DeleteByKeyIgnoreNotFound(
+		return r.clusterAPI.NonCachingClientWrapper.DeleteByKeyIgnoreNotFound(
 			ctx,
 			client.ObjectKey{Name: targetName, Namespace: targetNs},
 			&corev1.ConfigMap{},
@@ -566,7 +573,7 @@ func (r *CheUserNamespaceReconciler) reconcileGitTlsCertificate(ctx context.Cont
 		target.Data["host"] = gitCert.Data[constants.GitSelfSignedCertsConfigMapGitHostKey]
 	}
 
-	if err := r.nonCachedClientWrapper.Sync(
+	if err := r.clusterAPI.NonCachingClientWrapper.Sync(
 		ctx,
 		&target,
 		&clientwrapper.SyncOptions{DiffOpts: diffs.ConfigMapEnsureLabels},
@@ -579,7 +586,7 @@ func (r *CheUserNamespaceReconciler) reconcileGitTlsCertificate(ctx context.Cont
 
 func (r *CheUserNamespaceReconciler) reconcileNodeSelectorAndTolerations(ctx context.Context, targetNs string, checluster *chev2.CheCluster, cheCtx *chetypes.CheContext) error {
 	ns := &corev1.Namespace{}
-	if err := r.client.Get(ctx, client.ObjectKey{Name: targetNs}, ns); err != nil {
+	if err := r.clusterAPI.Client.Get(ctx, client.ObjectKey{Name: targetNs}, ns); err != nil {
 		return err
 	}
 
@@ -623,25 +630,47 @@ func (r *CheUserNamespaceReconciler) reconcileNodeSelectorAndTolerations(ctx con
 
 	ns.SetAnnotations(annos)
 
-	return r.client.Update(ctx, ns)
+	return r.clusterAPI.Client.Update(ctx, ns)
 }
 
 func (r *CheUserNamespaceReconciler) reconcileSCCPrivileges(
+	ctx context.Context,
 	username string,
 	targetNs string,
-	containerCapability containercapabilties.ContainerCapability,
+	containerCapability containercapabilities.ContainerCapability,
 	isContainerCapabilitiesEnabled bool,
-) error {
+) (bool, error) {
 	if username == "" {
-		return nil
+		return true, nil
 	}
 
 	if !isContainerCapabilitiesEnabled {
-		return r.clientWrapper.DeleteByKeyIgnoreNotFound(
-			context.TODO(),
+		if err := r.clusterAPI.ClientWrapper.DeleteByKeyIgnoreNotFound(
+			ctx,
 			types.NamespacedName{Name: containerCapability.GetUserClusterRoleBindingName(), Namespace: targetNs},
 			&rbacv1.RoleBinding{},
-		)
+		); err != nil {
+			return false, fmt.Errorf("failed to delete RoleBinding %s/%s: %w", targetNs, containerCapability.GetUserClusterRoleBindingName(), err)
+		}
+
+		return true, nil
+	}
+
+	// Check ClusterRole existence before RoleBinding creation in order not to produce
+	// a dangling RoleBinding referencing a non-existent ClusterRole. When the container
+	// build/run capability is enabled in the CheCluster, the main controller requires
+	// some time to provision the ClusterRole resource.
+	// See pkg/reconciler/container-capabilities/capabilities_reconciler.go
+	exists, err := r.clusterAPI.ClientWrapper.GetIgnoreNotFound(
+		ctx,
+		types.NamespacedName{Name: containerCapability.GetUserRoleName()},
+		&rbacv1.ClusterRole{},
+	)
+	if err != nil {
+		return false, fmt.Errorf("failed to get ClusterRole %s: %w", containerCapability.GetUserRoleName(), err)
+	}
+	if !exists {
+		return false, nil
 	}
 
 	rb := &rbacv1.RoleBinding{
@@ -668,11 +697,15 @@ func (r *CheUserNamespaceReconciler) reconcileSCCPrivileges(
 		},
 	}
 
-	return r.clientWrapper.Sync(
-		context.TODO(),
+	if err := r.clusterAPI.ClientWrapper.Sync(
+		ctx,
 		rb,
 		&clientwrapper.SyncOptions{DiffOpts: diffs.RoleBinding},
-	)
+	); err != nil {
+		return false, fmt.Errorf("failed to sync RoleBinding %s/%s: %w", rb.Namespace, rb.Name, err)
+	}
+
+	return true, nil
 }
 
 func prefixedName(name string) string {

@@ -157,17 +157,6 @@ func (k K8sClientWrapper) DeleteAllOf(
 	return k.cli.DeleteAllOf(ctx, obj, opts...)
 }
 
-func (k K8sClientWrapper) DeleteIgnoreNotFound(
-	ctx context.Context,
-	obj client.Object,
-	opts ...client.DeleteOption,
-) error {
-	if err := k.ensureGVK(obj); err != nil {
-		return err
-	}
-	return k.doDeleteIgnoreIfNotFound(ctx, obj, opts...)
-}
-
 func (k K8sClientWrapper) List(ctx context.Context, list client.ObjectList, opts ...client.ListOption) ([]runtime.Object, error) {
 	err := k.cli.List(ctx, list, opts...)
 	if err != nil {
@@ -316,10 +305,16 @@ func (k K8sClientWrapper) doSync(
 			// update (controller-runtime decodes the response back into the object).
 			// 'actual' comes from the informer cache, which may lag behind our own
 			// writes — overwriting 'obj' with a stale RV causes conflicts.
+			//
+			// The metadata of 'actual' is merged only into a blueprint built from scratch.
+			// An object carrying a resourceVersion was read from the cluster (or returned by a previous
+			// update), so its metadata is already complete; it is written as is: keys removed on purpose are not
+			// restored, and the optimistic concurrency check of the API server rejects the
+			// update if someone else changed the object in the meantime.
 			if obj.GetResourceVersion() == "" {
 				obj.SetResourceVersion(actual.GetResourceVersion())
+				mergeMetadata(syncOptions, obj, actual)
 			}
-			mergeMetadata(syncOptions, obj, actual)
 
 			err := k.cli.Update(ctx, obj)
 			if err == nil {

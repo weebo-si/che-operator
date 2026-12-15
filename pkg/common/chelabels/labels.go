@@ -15,6 +15,7 @@ package chelabels
 import (
 	"github.com/eclipse-che/che-operator/pkg/common/constants"
 	defaults "github.com/eclipse-che/che-operator/pkg/common/operator-defaults"
+	"github.com/eclipse-che/che-operator/pkg/common/utils"
 )
 
 func GetStandardLabels(component string) map[string]string {
@@ -32,5 +33,16 @@ func GetOperatorManagedLabels(component string) map[string]string {
 		constants.KubernetesComponentLabelKey: component,
 		constants.KubernetesManagedByLabelKey: defaults.GetOperatorName(),
 		constants.KubernetesPartOfLabelKey:    constants.CheEclipseOrg,
+	}
+}
+
+func IsOperatorManaged(labels map[string]string, component string) bool {
+	return utils.ContainsEntries(labels, GetOperatorManagedLabels(component))
+}
+
+func GetLegacySelector(component string) map[string]string {
+	return map[string]string{
+		"app":       defaults.GetCheFlavor(),
+		"component": component,
 	}
 }

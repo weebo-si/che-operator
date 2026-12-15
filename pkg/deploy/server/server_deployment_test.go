@@ -14,12 +14,15 @@ package server
 
 import (
 	"k8s.io/apimachinery/pkg/api/resource"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/eclipse-che/che-operator/pkg/common/constants"
+	"github.com/eclipse-che/che-operator/pkg/common/infrastructure"
 	defaults "github.com/eclipse-che/che-operator/pkg/common/operator-defaults"
 	"github.com/eclipse-che/che-operator/pkg/common/test"
 	"github.com/eclipse-che/che-operator/pkg/common/utils"
+	"github.com/eclipse-che/che-operator/pkg/provision/resources"
 	"github.com/stretchr/testify/assert"
 
 	"testing"
@@ -56,6 +59,7 @@ func TestDeployment(t *testing.T) {
 			cheCluster: &chev2.CheCluster{
 				ObjectMeta: metav1.ObjectMeta{
 					Namespace: "eclipse-che",
+					Name:      "eclipse-che",
 				},
 			},
 		},
@@ -69,6 +73,7 @@ func TestDeployment(t *testing.T) {
 			cheCluster: &chev2.CheCluster{
 				ObjectMeta: metav1.ObjectMeta{
 					Namespace: "eclipse-che",
+					Name:      "eclipse-che",
 				},
 				Spec: chev2.CheClusterSpec{
 					Components: chev2.CheClusterComponents{
@@ -99,22 +104,23 @@ func TestDeployment(t *testing.T) {
 
 	for _, testCase := range testCases {
 		t.Run(testCase.name, func(t *testing.T) {
-			cheCtx := test.NewCtxBuilder().WithCheCluster(testCase.cheCluster).WithObjects(testCase.initObjects...).Build()
+			test.StartOn(infrastructure.OpenShiftV4)
+
+			cheCtx := test.NewCheContextBuilder().WithCheCluster(testCase.cheCluster).WithObjects(testCase.initObjects...).Build()
 
 			server := NewCheServerReconciler()
 			deployment, err := server.getDeploymentSpec(cheCtx)
-
 			assert.Nil(t, err)
-			test.CompareResources(deployment,
-				test.TestExpectedResources{
-					MemoryLimit:   testCase.memoryLimit,
-					MemoryRequest: testCase.memoryRequest,
-					CpuRequest:    testCase.cpuRequest,
-					CpuLimit:      testCase.cpuLimit,
-				},
-				t)
 
-			test.ValidateSecurityContext(deployment, t)
+			resources := deployment.Spec.Template.Spec.Containers[0].Resources
+			assert.True(t, resources.Limits.Memory().Equal(resource.MustParse(testCase.memoryLimit)), "memory limit")
+			assert.True(t, resources.Requests.Memory().Equal(resource.MustParse(testCase.memoryRequest)), "memory request")
+			assert.True(t, resources.Limits.Cpu().Equal(resource.MustParse(testCase.cpuLimit)), "CPU limit")
+			assert.True(t, resources.Requests.Cpu().Equal(resource.MustParse(testCase.cpuRequest)), "CPU request")
+
+			securityContext := deployment.Spec.Template.Spec.Containers[0].SecurityContext
+			assert.Equal(t, corev1.Capability("ALL"), securityContext.Capabilities.Drop[0])
+			assert.Equal(t, ptr.To(false), securityContext.AllowPrivilegeEscalation)
 		})
 	}
 }
@@ -161,12 +167,8 @@ func TestMountBitBucketServerOAuthEnvVar(t *testing.T) {
 			expectedPrivateKeyPath:  "/che-conf/oauth/bitbucket/private.key",
 			expectedOAuthEndpoint:   "endpoint_1",
 			expectedVolume: corev1.Volume{
-				Name: "bitbucket-oauth-config",
-				VolumeSource: corev1.VolumeSource{
-					Secret: &corev1.SecretVolumeSource{
-						SecretName: "bitbucket-oauth-config",
-					},
-				},
+				Name:         "bitbucket-oauth-config",
+				VolumeSource: resources.VolumeSource.FromSecret("bitbucket-oauth-config"),
 			},
 			expectedVolumeMount: corev1.VolumeMount{
 				Name:      "bitbucket-oauth-config",
@@ -177,7 +179,9 @@ func TestMountBitBucketServerOAuthEnvVar(t *testing.T) {
 
 	for _, testCase := range testCases {
 		t.Run(testCase.name, func(t *testing.T) {
-			cheCtx := test.NewCtxBuilder().WithObjects(testCase.initObjects...).Build()
+			test.StartOn(infrastructure.OpenShiftV4)
+
+			cheCtx := test.NewCheContextBuilder().WithObjects(testCase.initObjects...).Build()
 
 			server := NewCheServerReconciler()
 			deployment, err := server.getDeploymentSpec(cheCtx)
@@ -194,13 +198,13 @@ func TestMountBitBucketServerOAuthEnvVar(t *testing.T) {
 			value = utils.GetEnvByName("CHE_OAUTH_BITBUCKET_ENDPOINT", container.Env)
 			assert.Equal(t, testCase.expectedOAuthEndpoint, value)
 
-			volume := test.FindVolume(deployment.Spec.Template.Spec.Volumes, "bitbucket-oauth-config")
+			volume := utils.Find(deployment.Spec.Template.Spec.Volumes, func(v corev1.Volume) bool { return v.Name == "bitbucket-oauth-config" })
 			assert.NotNil(t, volume)
-			assert.Equal(t, testCase.expectedVolume, volume)
+			assert.Equal(t, testCase.expectedVolume, *volume)
 
-			volumeMount := test.FindVolumeMount(container.VolumeMounts, "bitbucket-oauth-config")
+			volumeMount := utils.Find(container.VolumeMounts, func(vm corev1.VolumeMount) bool { return vm.Name == "bitbucket-oauth-config" })
 			assert.NotNil(t, volumeMount)
-			assert.Equal(t, testCase.expectedVolumeMount, volumeMount)
+			assert.Equal(t, testCase.expectedVolumeMount, *volumeMount)
 		})
 	}
 }
@@ -245,12 +249,8 @@ func TestMountBitbucketOAuthEnvVar(t *testing.T) {
 			expectedIdKeyPath:     "/che-conf/oauth/bitbucket/id",
 			expectedSecretKeyPath: "/che-conf/oauth/bitbucket/secret",
 			expectedVolume: corev1.Volume{
-				Name: "bitbucket-oauth-config",
-				VolumeSource: corev1.VolumeSource{
-					Secret: &corev1.SecretVolumeSource{
-						SecretName: "bitbucket-oauth-config",
-					},
-				},
+				Name:         "bitbucket-oauth-config",
+				VolumeSource: resources.VolumeSource.FromSecret("bitbucket-oauth-config"),
 			},
 			expectedVolumeMount: corev1.VolumeMount{
 				Name:      "bitbucket-oauth-config",
@@ -261,7 +261,8 @@ func TestMountBitbucketOAuthEnvVar(t *testing.T) {
 
 	for _, testCase := range testCases {
 		t.Run(testCase.name, func(t *testing.T) {
-			cheCtx := test.NewCtxBuilder().WithObjects(testCase.initObjects...).Build()
+			test.StartOn(infrastructure.OpenShiftV4)
+			cheCtx := test.NewCheContextBuilder().WithObjects(testCase.initObjects...).Build()
 
 			server := NewCheServerReconciler()
 			deployment, err := server.getDeploymentSpec(cheCtx)
@@ -275,18 +276,20 @@ func TestMountBitbucketOAuthEnvVar(t *testing.T) {
 			value = utils.GetEnvByName("CHE_OAUTH2_BITBUCKET_CLIENTSECRET__FILEPATH", container.Env)
 			assert.Equal(t, testCase.expectedSecretKeyPath, value)
 
-			volume := test.FindVolume(deployment.Spec.Template.Spec.Volumes, "bitbucket-oauth-config")
+			volume := utils.Find(deployment.Spec.Template.Spec.Volumes, func(v corev1.Volume) bool { return v.Name == "bitbucket-oauth-config" })
 			assert.NotNil(t, volume)
-			assert.Equal(t, testCase.expectedVolume, volume)
+			assert.Equal(t, testCase.expectedVolume, *volume)
 
-			volumeMount := test.FindVolumeMount(container.VolumeMounts, "bitbucket-oauth-config")
+			volumeMount := utils.Find(container.VolumeMounts, func(vm corev1.VolumeMount) bool { return vm.Name == "bitbucket-oauth-config" })
 			assert.NotNil(t, volumeMount)
-			assert.Equal(t, testCase.expectedVolumeMount, volumeMount)
+			assert.Equal(t, testCase.expectedVolumeMount, *volumeMount)
 		})
 	}
 }
 
 func TestMountGitHubOAuthEnvVar(t *testing.T) {
+	test.StartOn(infrastructure.OpenShiftV4)
+
 	secret1 := &corev1.Secret{
 		TypeMeta: metav1.TypeMeta{
 			Kind:       "Secret",
@@ -335,7 +338,7 @@ func TestMountGitHubOAuthEnvVar(t *testing.T) {
 		},
 	}
 
-	cheCtx := test.NewCtxBuilder().WithObjects(secret1).WithObjects(secret2).Build()
+	cheCtx := test.NewCheContextBuilder().WithObjects(secret1).WithObjects(secret2).Build()
 
 	server := NewCheServerReconciler()
 	deployment, err := server.getDeploymentSpec(cheCtx)
@@ -355,41 +358,41 @@ func TestMountGitHubOAuthEnvVar(t *testing.T) {
 	assert.Equal(t, "true", utils.GetEnvByName("CHE_INTEGRATION_GITHUB_DISABLE__SUBDOMAIN__ISOLATION", container.Env))
 	assert.Equal(t, "false", utils.GetEnvByName("CHE_INTEGRATION_GITHUB_DISABLE__SUBDOMAIN__ISOLATION__2", container.Env))
 
+	volume := utils.Find(deployment.Spec.Template.Spec.Volumes, func(v corev1.Volume) bool { return v.Name == "github-oauth-config" })
+	assert.NotNil(t, volume)
 	assert.Equal(t,
 		corev1.Volume{
-			Name: "github-oauth-config",
-			VolumeSource: corev1.VolumeSource{
-				Secret: &corev1.SecretVolumeSource{
-					SecretName: "github-oauth-config",
-				},
-			},
+			Name:         "github-oauth-config",
+			VolumeSource: resources.VolumeSource.FromSecret("github-oauth-config"),
 		},
-		test.FindVolume(deployment.Spec.Template.Spec.Volumes, "github-oauth-config"))
+		*volume)
 
+	volume = utils.Find(deployment.Spec.Template.Spec.Volumes, func(v corev1.Volume) bool { return v.Name == "github-oauth-config_2" })
+	assert.NotNil(t, volume)
 	assert.Equal(t,
 		corev1.Volume{
-			Name: "github-oauth-config_2",
-			VolumeSource: corev1.VolumeSource{
-				Secret: &corev1.SecretVolumeSource{
-					SecretName: "github-oauth-config_2",
-				},
-			},
+			Name:         "github-oauth-config_2",
+			VolumeSource: resources.VolumeSource.FromSecret("github-oauth-config_2"),
 		},
-		test.FindVolume(deployment.Spec.Template.Spec.Volumes, "github-oauth-config_2"))
+		*volume)
 
+	volumeMount := utils.Find(container.VolumeMounts, func(vm corev1.VolumeMount) bool { return vm.Name == "github-oauth-config" })
+	assert.NotNil(t, volumeMount)
 	assert.Equal(t,
 		corev1.VolumeMount{
 			Name:      "github-oauth-config",
 			MountPath: "/che-conf/oauth/github",
 		},
-		test.FindVolumeMount(container.VolumeMounts, "github-oauth-config"))
+		*volumeMount)
 
+	volumeMount = utils.Find(container.VolumeMounts, func(vm corev1.VolumeMount) bool { return vm.Name == "github-oauth-config_2" })
+	assert.NotNil(t, volumeMount)
 	assert.Equal(t,
 		corev1.VolumeMount{
 			Name:      "github-oauth-config_2",
 			MountPath: "/che-conf/oauth/github__2",
 		},
-		test.FindVolumeMount(container.VolumeMounts, "github-oauth-config_2"))
+		*volumeMount)
 }
 
 func TestMountAzureDevOpsOAuthEnvVar(t *testing.T) {
@@ -436,12 +439,8 @@ func TestMountAzureDevOpsOAuthEnvVar(t *testing.T) {
 			expectedSecretKeyPath:   "/che-conf/oauth/azure-devops/secret",
 			expectedOAuthEndpoint:   "endpoint_1",
 			expectedVolume: corev1.Volume{
-				Name: "azure-devops-oauth-config",
-				VolumeSource: corev1.VolumeSource{
-					Secret: &corev1.SecretVolumeSource{
-						SecretName: "azure-devops-oauth-config",
-					},
-				},
+				Name:         "azure-devops-oauth-config",
+				VolumeSource: resources.VolumeSource.FromSecret("azure-devops-oauth-config"),
 			},
 			expectedVolumeMount: corev1.VolumeMount{
 				Name:      "azure-devops-oauth-config",
@@ -452,7 +451,9 @@ func TestMountAzureDevOpsOAuthEnvVar(t *testing.T) {
 
 	for _, testCase := range testCases {
 		t.Run(testCase.name, func(t *testing.T) {
-			cheCtx := test.NewCtxBuilder().WithObjects(testCase.initObjects...).Build()
+			test.StartOn(infrastructure.OpenShiftV4)
+
+			cheCtx := test.NewCheContextBuilder().WithObjects(testCase.initObjects...).Build()
 
 			server := NewCheServerReconciler()
 			deployment, err := server.getDeploymentSpec(cheCtx)
@@ -469,18 +470,20 @@ func TestMountAzureDevOpsOAuthEnvVar(t *testing.T) {
 			value = utils.GetEnvByName("CHE_OAUTH2_AZURE_DEVOPS_CLIENTSECRET__FILEPATH", container.Env)
 			assert.Equal(t, testCase.expectedSecretKeyPath, value)
 
-			volume := test.FindVolume(deployment.Spec.Template.Spec.Volumes, "azure-devops-oauth-config")
+			volume := utils.Find(deployment.Spec.Template.Spec.Volumes, func(v corev1.Volume) bool { return v.Name == "azure-devops-oauth-config" })
 			assert.NotNil(t, volume)
-			assert.Equal(t, testCase.expectedVolume, volume)
+			assert.Equal(t, testCase.expectedVolume, *volume)
 
-			volumeMount := test.FindVolumeMount(container.VolumeMounts, "azure-devops-oauth-config")
+			volumeMount := utils.Find(container.VolumeMounts, func(vm corev1.VolumeMount) bool { return vm.Name == "azure-devops-oauth-config" })
 			assert.NotNil(t, volumeMount)
-			assert.Equal(t, testCase.expectedVolumeMount, volumeMount)
+			assert.Equal(t, testCase.expectedVolumeMount, *volumeMount)
 		})
 	}
 }
 
 func TestMountGitLabOAuthEnvVar(t *testing.T) {
+	test.StartOn(infrastructure.OpenShiftV4)
+
 	secret1 := &corev1.Secret{
 		TypeMeta: metav1.TypeMeta{
 			Kind:       "Secret",
@@ -528,7 +531,7 @@ func TestMountGitLabOAuthEnvVar(t *testing.T) {
 		},
 	}
 
-	cheCtx := test.NewCtxBuilder().WithObjects(secret1).WithObjects(secret2).Build()
+	cheCtx := test.NewCheContextBuilder().WithObjects(secret1).WithObjects(secret2).Build()
 
 	server := NewCheServerReconciler()
 	deployment, err := server.getDeploymentSpec(cheCtx)
@@ -547,39 +550,31 @@ func TestMountGitLabOAuthEnvVar(t *testing.T) {
 
 	assert.Equal(t,
 		corev1.Volume{
-			Name: "gitlab-oauth-config",
-			VolumeSource: corev1.VolumeSource{
-				Secret: &corev1.SecretVolumeSource{
-					SecretName: "gitlab-oauth-config",
-				},
-			},
+			Name:         "gitlab-oauth-config",
+			VolumeSource: resources.VolumeSource.FromSecret("gitlab-oauth-config"),
 		},
-		test.FindVolume(deployment.Spec.Template.Spec.Volumes, "gitlab-oauth-config"))
+		*utils.Find(deployment.Spec.Template.Spec.Volumes, func(v corev1.Volume) bool { return v.Name == "gitlab-oauth-config" }))
 
 	assert.Equal(t,
 		corev1.Volume{
-			Name: "gitlab-oauth-config_2",
-			VolumeSource: corev1.VolumeSource{
-				Secret: &corev1.SecretVolumeSource{
-					SecretName: "gitlab-oauth-config_2",
-				},
-			},
+			Name:         "gitlab-oauth-config_2",
+			VolumeSource: resources.VolumeSource.FromSecret("gitlab-oauth-config_2"),
 		},
-		test.FindVolume(deployment.Spec.Template.Spec.Volumes, "gitlab-oauth-config_2"))
+		*utils.Find(deployment.Spec.Template.Spec.Volumes, func(v corev1.Volume) bool { return v.Name == "gitlab-oauth-config_2" }))
 
 	assert.Equal(t,
 		corev1.VolumeMount{
 			Name:      "gitlab-oauth-config",
 			MountPath: "/che-conf/oauth/gitlab",
 		},
-		test.FindVolumeMount(container.VolumeMounts, "gitlab-oauth-config"))
+		*utils.Find(container.VolumeMounts, func(vm corev1.VolumeMount) bool { return vm.Name == "gitlab-oauth-config" }))
 
 	assert.Equal(t,
 		corev1.VolumeMount{
 			Name:      "gitlab-oauth-config_2",
 			MountPath: "/che-conf/oauth/gitlab__2",
 		},
-		test.FindVolumeMount(container.VolumeMounts, "gitlab-oauth-config_2"))
+		*utils.Find(container.VolumeMounts, func(vm corev1.VolumeMount) bool { return vm.Name == "gitlab-oauth-config_2" }))
 }
 
 func TestMountForgejoOAuthEnvVar(t *testing.T) {
@@ -609,7 +604,8 @@ func TestMountForgejoOAuthEnvVar(t *testing.T) {
 	}
 
 	t.Run("no secret", func(t *testing.T) {
-		ctx := test.NewCtxBuilder().Build()
+		test.StartOn(infrastructure.OpenShiftV4)
+		ctx := test.NewCheContextBuilder().Build()
 
 		server := NewCheServerReconciler()
 		deployment, err := server.getDeploymentSpec(ctx)
@@ -625,7 +621,8 @@ func TestMountForgejoOAuthEnvVar(t *testing.T) {
 	})
 
 	t.Run("one secret", func(t *testing.T) {
-		ctx := test.NewCtxBuilder().WithObjects(newForgejoSecret("forgejo-oauth-config", "https://forgejo.example.com")).Build()
+		test.StartOn(infrastructure.OpenShiftV4)
+		ctx := test.NewCheContextBuilder().WithObjects(newForgejoSecret("forgejo-oauth-config", "https://forgejo.example.com")).Build()
 
 		server := NewCheServerReconciler()
 		deployment, err := server.getDeploymentSpec(ctx)
@@ -641,25 +638,22 @@ func TestMountForgejoOAuthEnvVar(t *testing.T) {
 
 		assert.Equal(t,
 			corev1.Volume{
-				Name: "forgejo-oauth-config",
-				VolumeSource: corev1.VolumeSource{
-					Secret: &corev1.SecretVolumeSource{
-						SecretName: "forgejo-oauth-config",
-					},
-				},
+				Name:         "forgejo-oauth-config",
+				VolumeSource: resources.VolumeSource.FromSecret("forgejo-oauth-config"),
 			},
-			test.FindVolume(deployment.Spec.Template.Spec.Volumes, "forgejo-oauth-config"))
+			*utils.Find(deployment.Spec.Template.Spec.Volumes, func(v corev1.Volume) bool { return v.Name == "forgejo-oauth-config" }))
 
 		assert.Equal(t,
 			corev1.VolumeMount{
 				Name:      "forgejo-oauth-config",
 				MountPath: "/che-conf/oauth/forgejo",
 			},
-			test.FindVolumeMount(container.VolumeMounts, "forgejo-oauth-config"))
+			*utils.Find(container.VolumeMounts, func(vm corev1.VolumeMount) bool { return vm.Name == "forgejo-oauth-config" }))
 	})
 
 	t.Run("two secrets sorted by endpoint", func(t *testing.T) {
-		ctx := test.NewCtxBuilder().
+		test.StartOn(infrastructure.OpenShiftV4)
+		ctx := test.NewCheContextBuilder().
 			WithObjects(newForgejoSecret("forgejo-oauth-config-b", "https://forgejo-b.example.com")).
 			WithObjects(newForgejoSecret("forgejo-oauth-config-a", "https://forgejo-a.example.com")).
 			Build()
@@ -684,21 +678,22 @@ func TestMountForgejoOAuthEnvVar(t *testing.T) {
 				Name:      "forgejo-oauth-config-a",
 				MountPath: "/che-conf/oauth/forgejo",
 			},
-			test.FindVolumeMount(container.VolumeMounts, "forgejo-oauth-config-a"))
+			*utils.Find(container.VolumeMounts, func(vm corev1.VolumeMount) bool { return vm.Name == "forgejo-oauth-config-a" }))
 
 		assert.Equal(t,
 			corev1.VolumeMount{
 				Name:      "forgejo-oauth-config-b",
 				MountPath: "/che-conf/oauth/forgejo__2",
 			},
-			test.FindVolumeMount(container.VolumeMounts, "forgejo-oauth-config-b"))
+			*utils.Find(container.VolumeMounts, func(vm corev1.VolumeMount) bool { return vm.Name == "forgejo-oauth-config-b" }))
 	})
 
 	t.Run("secrets without endpoint are skipped", func(t *testing.T) {
 		missingEndpointSecret := newForgejoSecret("forgejo-oauth-config-missing-endpoint", "")
 		delete(missingEndpointSecret.Annotations, "che.eclipse.org/scm-server-endpoint")
 
-		ctx := test.NewCtxBuilder().
+		test.StartOn(infrastructure.OpenShiftV4)
+		ctx := test.NewCheContextBuilder().
 			WithObjects(missingEndpointSecret).
 			WithObjects(newForgejoSecret("forgejo-oauth-config-empty-endpoint", "")).
 			WithObjects(newForgejoSecret("forgejo-oauth-config", "https://forgejo.example.com")).
@@ -721,16 +716,17 @@ func TestMountForgejoOAuthEnvVar(t *testing.T) {
 				Name:      "forgejo-oauth-config",
 				MountPath: "/che-conf/oauth/forgejo",
 			},
-			test.FindVolumeMount(container.VolumeMounts, "forgejo-oauth-config"))
+			*utils.Find(container.VolumeMounts, func(vm corev1.VolumeMount) bool { return vm.Name == "forgejo-oauth-config" }))
 
 		for _, name := range []string{"forgejo-oauth-config-missing-endpoint", "forgejo-oauth-config-empty-endpoint"} {
-			assert.Empty(t, test.FindVolume(deployment.Spec.Template.Spec.Volumes, name))
-			assert.Empty(t, test.FindVolumeMount(container.VolumeMounts, name))
+			assert.Nil(t, utils.Find(deployment.Spec.Template.Spec.Volumes, func(v corev1.Volume) bool { return v.Name == name }))
+			assert.Nil(t, utils.Find(container.VolumeMounts, func(vm corev1.VolumeMount) bool { return vm.Name == name }))
 		}
 	})
 
 	t.Run("three secrets", func(t *testing.T) {
-		ctx := test.NewCtxBuilder().
+		test.StartOn(infrastructure.OpenShiftV4)
+		ctx := test.NewCheContextBuilder().
 			WithObjects(newForgejoSecret("forgejo-oauth-config-c", "https://forgejo-c.example.com")).
 			WithObjects(newForgejoSecret("forgejo-oauth-config-b", "https://forgejo-b.example.com")).
 			WithObjects(newForgejoSecret("forgejo-oauth-config-a", "https://forgejo-a.example.com")).
@@ -754,6 +750,6 @@ func TestMountForgejoOAuthEnvVar(t *testing.T) {
 				Name:      "forgejo-oauth-config-c",
 				MountPath: "/che-conf/oauth/forgejo__3",
 			},
-			test.FindVolumeMount(container.VolumeMounts, "forgejo-oauth-config-c"))
+			*utils.Find(container.VolumeMounts, func(vm corev1.VolumeMount) bool { return vm.Name == "forgejo-oauth-config-c" }))
 	})
 }

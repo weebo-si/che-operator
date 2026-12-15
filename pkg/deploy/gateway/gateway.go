@@ -171,7 +171,7 @@ func syncAll(
 		return false, err
 	}
 
-	if done, err := deploy.SyncDeploymentSpecToCluster(cheCtx, depl, deploy.DefaultDeploymentDiffOpts); !done {
+	if err := resources.Deployment.Sync(cheCtx, depl); err != nil {
 		return false, err
 	}
 
@@ -285,7 +285,7 @@ func GetConfigmapForGatewayConfig(
 			Kind:       "ConfigMap",
 		},
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      GatewayConfigMapNamePrefix + componentName,
+			Name:      GetConfigmapName(componentName),
 			Namespace: cheCtx.CheCluster.Namespace,
 			Labels: labels.Merge(
 				deploy.GetLabels(gatewayConfigComponentName),
@@ -302,6 +302,10 @@ func GetConfigmapForGatewayConfig(
 	}
 
 	return ret, nil
+}
+
+func GetConfigmapName(componentName string) string {
+	return GatewayConfigMapNamePrefix + componentName
 }
 
 func getGatewayServiceAccountSpec(instance *chev2.CheCluster) corev1.ServiceAccount {
@@ -505,13 +509,13 @@ func getGatewayDeploymentSpec(cheCtx *chetypes.CheContext) (*appsv1.Deployment, 
 		},
 	}
 
-	resources.Pod.EnsureSecurityStandards(
-		&deployment.Spec.Template.Spec,
+	if err := resources.Deployment.Customize(
+		cheCtx,
+		deployment,
+		cheCtx.CheCluster.Spec.Networking.Auth.Gateway.Deployment,
 		constants.DefaultSecurityContextRunAsUser,
 		constants.DefaultSecurityContextFsGroup,
-	)
-
-	if err := deploy.OverrideDeployment(cheCtx, deployment, cheCtx.CheCluster.Spec.Networking.Auth.Gateway.Deployment); err != nil {
+	); err != nil {
 		return nil, err
 	}
 
@@ -672,14 +676,8 @@ func getTraefikContainerVolumeMounts(instance *chev2.CheCluster) []corev1.Volume
 func getVolumesSpec(instance *chev2.CheCluster) []corev1.Volume {
 	volumes := []corev1.Volume{
 		{
-			Name: "static-config",
-			VolumeSource: corev1.VolumeSource{
-				ConfigMap: &corev1.ConfigMapVolumeSource{
-					LocalObjectReference: corev1.LocalObjectReference{
-						Name: "che-gateway-config",
-					},
-				},
-			},
+			Name:         "static-config",
+			VolumeSource: resources.VolumeSource.FromConfigMap("che-gateway-config"),
 		},
 		{
 			Name: "dynamic-config",
@@ -695,14 +693,8 @@ func getVolumesSpec(instance *chev2.CheCluster) []corev1.Volume {
 
 	if instance.IsAccessTokenConfigured() {
 		volumes = append(volumes, corev1.Volume{
-			Name: "header-rewrite-traefik-plugin",
-			VolumeSource: corev1.VolumeSource{
-				ConfigMap: &corev1.ConfigMapVolumeSource{
-					LocalObjectReference: corev1.LocalObjectReference{
-						Name: "che-gateway-config-header-rewrite-traefik-plugin",
-					},
-				},
-			},
+			Name:         "header-rewrite-traefik-plugin",
+			VolumeSource: resources.VolumeSource.FromConfigMap("che-gateway-config-header-rewrite-traefik-plugin"),
 		})
 	}
 

@@ -45,6 +45,9 @@ import (
 //   - builds the sync options: existing labels and annotations are merged rather than replaced,
 //     and only the labels and annotations defined on the given object participate in the diff,
 //     together with the controller owner reference and the finalizers (for the CheCluster itself).
+//     This applies to a blueprint built from scratch (no resourceVersion). An object carrying a
+//     resourceVersion (read from the cluster) is written as is: nothing is merged and all its
+//     labels and annotations are compared, so keys removed from it are removed from the cluster too.
 //   - retries the sync with recreation if the update failed because an immutable field has changed,
 //     but only when `allowForceRecreate` is set.
 func SyncObject(
@@ -54,27 +57,22 @@ func SyncObject(
 	suppressDiff bool,
 	allowForceRecreate bool) error {
 
-	var cw clientwrapper.ClientWrapper
+	cw := getClientWrapper(cheCtx, obj)
 
-	if isCheCluster(obj) || obj.GetLabels()[constants.KubernetesPartOfLabelKey] == constants.CheEclipseOrg {
-		cw = cheCtx.ClusterAPI.ClientWrapper
-	} else {
-		cw = cheCtx.ClusterAPI.NonCachingClientWrapper
-	}
-
-	// the CheCluster cannot own itself
-	if cheCtx.CheCluster != nil && !isCheCluster(obj) {
-		if obj.GetNamespace() == cheCtx.CheCluster.Namespace {
-			if err := controllerutil.SetControllerReference(cheCtx.CheCluster, obj, cheCtx.ClusterAPI.Scheme); err != nil {
-				return getSyncError(obj, err)
-			}
-		}
+	if err := setControllerReference(cheCtx, obj); err != nil {
+		return getSyncError(obj, err)
 	}
 
 	// The operator fully owns the finalizers of the CheCluster itself, so they are synced
 	// and compared. On every other object, finalizers set by other controllers must be
 	// preserved and kept out of the comparison.
 	preserveFinalizers := !isCheCluster(obj)
+
+	// An object carrying a resourceVersion was read from the cluster (or returned by a previous
+	// update), and the client wrapper writes it as is, without merging the existing metadata into
+	// it. All its labels and annotations are compared then, otherwise a key removed on purpose
+	// would not be detected and the object would not be updated.
+	compareAllMetadataKeys := obj.GetResourceVersion() != ""
 
 	opts := &clientwrapper.SyncOptions{
 		MergeAnnotations:   true,
@@ -86,6 +84,7 @@ func SyncObject(
 			cmpMetadata(
 				slices.Collect(maps.Keys(obj.GetLabels())),
 				slices.Collect(maps.Keys(obj.GetAnnotations())),
+				compareAllMetadataKeys,
 				preserveFinalizers,
 			),
 		},
@@ -112,6 +111,31 @@ func SyncObject(
 	return nil
 }
 
+// Create creates the object in the cluster. Unlike `SyncObject`, the object is
+// never updated: if it already exists, an AlreadyExists error is returned.
+//
+// As with `SyncObject` it:
+//   - selects the client to use: the cached one for objects labeled with
+//     `app.kubernetes.io/part-of: che.eclipse.org`; see `getCacheFunc` in `cmd/main.go`.
+//   - sets the CheCluster as the controller owner if the object lives in the same namespace as the CR.
+//   - drops the resource version so that a blueprint reused across reconciles
+//     is always accepted by the API server.
+func Create(cheCtx *chetypes.CheContext, obj client.Object) error {
+	cw := getClientWrapper(cheCtx, obj)
+
+	if err := setControllerReference(cheCtx, obj); err != nil {
+		return getCreateError(obj, err)
+	}
+
+	obj.SetResourceVersion("")
+
+	if err := cw.Create(cheCtx.Context, obj); err != nil {
+		return getCreateError(obj, err)
+	}
+
+	return nil
+}
+
 // SyncObjectStatus ensures that the status subresource of the object is up to date in the cluster.
 // It mirrors `SyncObject` but syncs only the status: the spec and the metadata are not touched.
 // The object must already exist, otherwise an error is returned.
@@ -121,13 +145,7 @@ func SyncObjectStatus(
 	diff cmp.Options,
 	suppressDiff bool) error {
 
-	var cw clientwrapper.ClientWrapper
-
-	if isCheCluster(obj) || obj.GetLabels()[constants.KubernetesPartOfLabelKey] == constants.CheEclipseOrg {
-		cw = cheCtx.ClusterAPI.ClientWrapper
-	} else {
-		cw = cheCtx.ClusterAPI.NonCachingClientWrapper
-	}
+	cw := getClientWrapper(cheCtx, obj)
 
 	opts := &clientwrapper.SyncOptions{
 		SuppressDiff:  suppressDiff,
@@ -170,13 +188,36 @@ func GetObject(
 	return exists, nil
 }
 
-// DeleteObject ensures that the object is deleted in the cluster.
+// List fetches all objects of the given list type into list, scoped by
+// the provided list options (namespace, label selector, etc.).
+//
+// The client is selected from the label selector: the cached ClientWrapper is
+// used only when the selector requires the `app.kubernetes.io/part-of: che.eclipse.org`
+// label; otherwise the non-caching client is used
+func List(
+	cheCtx *chetypes.CheContext,
+	list client.ObjectList,
+	opts ...client.ListOption,
+) error {
+	cw := cheCtx.ClusterAPI.NonCachingClientWrapper
+	if hasEclipseCheSelector(opts...) {
+		cw = cheCtx.ClusterAPI.ClientWrapper
+	}
+
+	if _, err := cw.List(cheCtx.Context, list, opts...); err != nil {
+		return fmt.Errorf("failed to list %s: %w", clientwrapper.GetObjectType(list), err)
+	}
+
+	return nil
+}
+
+// Delete ensures that the object is deleted in the cluster.
 //
 // It always uses the cached ClientWrapper, and the operator's cache only watches
 // objects labeled with `app.kubernetes.io/part-of: che.eclipse.org` (see `getCacheFunc`
 // in `cmd/main.go`). So it is only correct for objects the operator manages or has
 // backfilled; for arbitrary objects the non-caching client must be used directly.
-func DeleteObject(
+func Delete(
 	cheCtx *chetypes.CheContext,
 	name string,
 	namespace string,
@@ -225,9 +266,47 @@ func DeleteAllManaged(
 	return nil
 }
 
+// getClientWrapper selects the client to use for the given object: the cached
+// ClientWrapper for the CheCluster itself and for objects labeled with
+// `app.kubernetes.io/part-of: che.eclipse.org`; the non-caching one otherwise.
+// See `getCacheFunc` in `cmd/main.go`.
+func getClientWrapper(cheCtx *chetypes.CheContext, obj client.Object) clientwrapper.ClientWrapper {
+	if isCheCluster(obj) || obj.GetLabels()[constants.KubernetesPartOfLabelKey] == constants.CheEclipseOrg {
+		return cheCtx.ClusterAPI.ClientWrapper
+	}
+
+	return cheCtx.ClusterAPI.NonCachingClientWrapper
+}
+
+// setControllerReference sets the CheCluster as the controller owner of the object
+// if the object lives in the same namespace as the CR and no controller owner is
+// already set, so an owner set by another controller is never overwritten.
+// The CheCluster cannot own itself, and cross-namespace owner references are not
+// supported by Kubernetes.
+func setControllerReference(cheCtx *chetypes.CheContext, obj client.Object) error {
+	if cheCtx.CheCluster == nil || isCheCluster(obj) {
+		return nil
+	}
+
+	if metav1.GetControllerOf(obj) != nil {
+		return nil
+	}
+
+	if obj.GetNamespace() == cheCtx.CheCluster.Namespace {
+		if err := controllerutil.SetControllerReference(cheCtx.CheCluster, obj, cheCtx.ClusterAPI.Scheme); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
 // cmpMetadata compares only the specified labels and annotations, finalizers (unless
-// preserveFinalizers is false), and the controller owner reference. All other metadata is
+// preserveFinalizers is true), and the controller owner reference. All other metadata is
 // ignored. Finalizers are compared as a set, since their order is not significant.
+//
+// If compareAllKeys is true, labelKeys and annotationKeys are ignored and all labels and
+// annotations are compared, so that a key present only on one side is detected as well.
 //
 // It is applied as a metav1.ObjectMeta transformer via cmp.FilterPath. It only works
 // with types embedding metav1.ObjectMeta at the top level; it has no effect on
@@ -236,18 +315,12 @@ func DeleteAllManaged(
 func cmpMetadata(
 	labelKeys []string,
 	annotationKeys []string,
+	compareAllKeys bool,
 	preserveFinalizers bool,
 ) cmp.Option {
 	transform := cmp.Transformer("cmpMetadata", func(m metav1.ObjectMeta) comparableMetadata {
-		labels := make(map[string]string, len(labelKeys))
-		for _, key := range labelKeys {
-			labels[key] = m.Labels[key]
-		}
-
-		annotations := make(map[string]string, len(annotationKeys))
-		for _, key := range annotationKeys {
-			annotations[key] = m.Annotations[key]
-		}
+		labels := selectEntries(m.Labels, labelKeys, compareAllKeys)
+		annotations := selectEntries(m.Annotations, annotationKeys, compareAllKeys)
 
 		var finalizers []string
 		if !preserveFinalizers {
@@ -263,6 +336,25 @@ func cmpMetadata(
 	})
 
 	return cmp.FilterPath(isRootMetadata, transform)
+}
+
+// selectEntries returns a new map with the entries of m for the given keys; a key missing
+// from m maps to an empty value. If allKeys is true, all entries of m are returned instead.
+// The result is never nil, so that a nil map and an empty map compare as equal.
+func selectEntries(m map[string]string, keys []string, allKeys bool) map[string]string {
+	if allKeys {
+		result := make(map[string]string, len(m))
+		maps.Copy(result, m)
+
+		return result
+	}
+
+	result := make(map[string]string, len(keys))
+	for _, key := range keys {
+		result[key] = m[key]
+	}
+
+	return result
 }
 
 // comparableMetadata is the reduced view of `metav1.ObjectMeta` that `cmpMetadata` compares.
@@ -288,6 +380,20 @@ func isRootMetadata(p cmp.Path) bool {
 	return true
 }
 
+// hasEclipseCheSelector reports whether the list options carry a label selector
+// that requires the `app.kubernetes.io/part-of: che.eclipse.org` label.
+func hasEclipseCheSelector(opts ...client.ListOption) bool {
+	listOptions := &client.ListOptions{}
+	listOptions.ApplyOptions(opts)
+
+	if listOptions.LabelSelector == nil {
+		return false
+	}
+
+	value, matches := listOptions.LabelSelector.RequiresExactMatch(constants.KubernetesPartOfLabelKey)
+	return matches && value == constants.CheEclipseOrg
+}
+
 // isFieldImmutableError reports whether the API server rejected an update because it
 // touched an immutable field. Kubernetes exposes no structured signal for this, so the
 // message has to be matched; `validation.FieldImmutableErrorMsg` covers the generic
@@ -295,6 +401,10 @@ func isRootMetadata(p cmp.Path) bool {
 // Deployment.Selector.
 func isFieldImmutableError(err error) bool {
 	return apierrors.IsInvalid(err) && strings.Contains(err.Error(), validation.FieldImmutableErrorMsg)
+}
+
+func getCreateError(obj client.Object, cause error) error {
+	return fmt.Errorf("failed to create %s %s/%s: %w", clientwrapper.GetObjectType(obj), obj.GetNamespace(), obj.GetName(), cause)
 }
 
 func getSyncError(obj client.Object, cause error) error {

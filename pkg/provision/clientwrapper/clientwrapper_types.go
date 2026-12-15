@@ -40,9 +40,6 @@ type ClientWrapper interface {
 	// Returns true if object exists otherwise returns false.
 	// Returns nil if object is retrieved or not found otherwise returns error.
 	GetIgnoreNotFound(ctx context.Context, key client.ObjectKey, objectMeta client.Object, opts ...client.GetOption) (bool, error)
-	// DeleteIgnoreNotFound deletes object.
-	// Returns nil if object is deleted or not found otherwise returns error.
-	DeleteIgnoreNotFound(ctx context.Context, obj client.Object, opts ...client.DeleteOption) error
 	// DeleteByKeyIgnoreNotFound deletes object by key.
 	// The object is fetched from the cluster first, so the object passed in
 	// only needs to carry the type, not the actual content.
@@ -67,12 +64,15 @@ type SyncOption interface {
 }
 
 type SyncOptions struct {
-	// MergeLabels can be used to merge labels from existing object to the new one
+	// MergeLabels can be used to merge labels from existing object to the new one.
+	// Applied only when the new object has no resourceVersion (a blueprint built from scratch).
 	MergeLabels bool
-	// MergeAnnotations can be used to merge annotations from existing object to the new one
+	// MergeAnnotations can be used to merge annotations from existing object to the new one.
+	// Applied only when the new object has no resourceVersion (a blueprint built from scratch).
 	MergeAnnotations bool
 	// PreserveFinalizers can be used to keep the finalizers of the existing object on update,
-	// so that finalizers owned by other controllers are not stripped
+	// so that finalizers owned by other controllers are not stripped.
+	// Applied only when the new object has no resourceVersion (a blueprint built from scratch).
 	PreserveFinalizers bool
 	// SuppressDiff can be used to suppress printing diff when object is not in sync
 	SuppressDiff bool

@@ -145,7 +145,7 @@ func updateWorkspaceConfig(cheCtx *chetypes.CheContext, operatorConfig *controll
 	// we need to disable automatic proxy handling in the DevWorkspace Operator as its implementation collides
 	// with ours -- they set environment variables the deployment spec explicitly, which overrides the proxy-settings
 	// automount configmap.
-	if cheCtx.Proxy.HttpProxy != "" || cheCtx.Proxy.HttpsProxy != "" {
+	if cheCtx.Proxy.IsPresent() {
 		if operatorConfig.Routing == nil {
 			operatorConfig.Routing = &controllerv1alpha1.RoutingConfig{}
 		}
@@ -264,6 +264,11 @@ func updateAnnotations(cheCluster *chev2.CheCluster, workspaceConfig *controller
 }
 
 func updateIgnoredUnrecoverableEvents(ignoredUnrecoverableEvents []string, workspaceConfig *controllerv1alpha1.WorkspaceConfig) {
+	if len(ignoredUnrecoverableEvents) == 0 {
+		// Keep it nil to prevent endless reconciling
+		workspaceConfig.IgnoredUnrecoverableEvents = nil
+		return
+	}
 	workspaceConfig.IgnoredUnrecoverableEvents = ignoredUnrecoverableEvents
 }
 
