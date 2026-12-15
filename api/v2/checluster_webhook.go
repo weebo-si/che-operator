@@ -108,14 +108,20 @@ func (r *CheClusterValidator) ValidateCreate(ctx context.Context, cheCluster *Ch
 	if err := r.ensureSingletonCheCluster(ctx); err != nil {
 		return []string{}, err
 	}
-	return []string{}, r.validate(ctx, cheCluster)
+	if err := r.validate(ctx, cheCluster); err != nil {
+		return []string{}, err
+	}
+	return r.forgejoWarnings(ctx, cheCluster), nil
 }
 
 // ValidateUpdate implements admission.Validator so a webhook will be registered for the type CheCluster.
 func (r *CheClusterValidator) ValidateUpdate(ctx context.Context, _, newObj *CheCluster) (admission.Warnings, error) {
 	webhookLogger.Info("Validation for CheCluster upon update", "name", newObj.GetName())
 
-	return nil, r.validate(ctx, newObj)
+	if err := r.validate(ctx, newObj); err != nil {
+		return nil, err
+	}
+	return r.forgejoWarnings(ctx, newObj), nil
 }
 
 // ValidateDelete implements admission.Validator so a webhook will be registered for the type CheCluster.
@@ -206,6 +212,49 @@ func (r *CheClusterValidator) validate(ctx context.Context, checluster *CheClust
 		}
 	}
 
+	for _, forgejo := range checluster.Spec.GitServices.Forgejo {
+		if err := r.validateOAuthSecret(
+			ctx,
+			forgejo.SecretName,
+			constants.ForgejoOAuth,
+			"",
+			nil,
+			checluster.Namespace,
+		); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+// forgejoWarnings warns when more Forgejo OAuth secrets exist than che-server can use.
+func (r *CheClusterValidator) forgejoWarnings(ctx context.Context, checluster *CheCluster) admission.Warnings {
+	secrets := &corev1.SecretList{}
+	err := clusterapi.Get().NonCachingClient.List(ctx, secrets,
+		client.InNamespace(checluster.Namespace),
+		client.MatchingLabels{
+			constants.KubernetesPartOfLabelKey:    constants.CheEclipseOrg,
+			constants.KubernetesComponentLabelKey: constants.OAuthScmConfiguration,
+		},
+	)
+	if err != nil {
+		webhookLogger.Error(err, "Failed to list SCM OAuth secrets.")
+		return nil
+	}
+
+	count := 0
+	for _, secret := range secrets.Items {
+		if secret.Annotations[constants.CheEclipseOrgOAuthScmServer] == constants.ForgejoOAuth {
+			count++
+		}
+	}
+
+	if count > constants.ForgejoMaxOAuthConfigs {
+		return admission.Warnings{
+			fmt.Sprintf("%d Forgejo OAuth secrets found, che-server only reads the first %d (sorted by '%s' annotation)", count, constants.ForgejoMaxOAuthConfigs, constants.CheEclipseOrgScmServerEndpoint),
+		}
+	}
 	return nil
 }
 
@@ -230,6 +279,13 @@ func (r *CheClusterValidator) validateOAuthSecret(
 			return fmt.Errorf("secret '%s' not found", secretName)
 		}
 		return fmt.Errorf("error reading '%s' secret: %w", secretName, err)
+	}
+
+	if scmProvider == constants.ForgejoOAuth {
+		// validate before patching, so a rejected secret is not labelled and then mounted by the operator
+		if err := r.validateForgejoOAuthSecret(secret); err != nil {
+			return err
+		}
 	}
 
 	if err := r.ensureScmLabelsAndAnnotations(
@@ -276,6 +332,15 @@ func (r *CheClusterValidator) validateGitHubOAuthSecretDataKeys(secret *corev1.S
 
 func (r *CheClusterValidator) validateGitLabOAuthSecretDataKeys(secret *corev1.Secret) error {
 	keys2validate := []string{constants.GitLabOAuthConfigClientIdFileName, constants.GitLabOAuthConfigClientSecretFileName}
+	return r.validateSecretDataKeys(secret, keys2validate)
+}
+
+func (r *CheClusterValidator) validateForgejoOAuthSecret(secret *corev1.Secret) error {
+	// Forgejo has no default public instance, the server endpoint is mandatory
+	if secret.Annotations[constants.CheEclipseOrgScmServerEndpoint] == "" {
+		return fmt.Errorf("annotation '%s' not found in secret %s", constants.CheEclipseOrgScmServerEndpoint, secret.Name)
+	}
+	keys2validate := []string{constants.ForgejoOAuthConfigClientIdFileName, constants.ForgejoOAuthConfigClientSecretFileName}
 	return r.validateSecretDataKeys(secret, keys2validate)
 }
 
